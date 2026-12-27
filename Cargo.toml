@@ -1,0 +1,29 @@
+[workspace]
+members = [".", "installer"]
+default-members = ["."]
+resolver = "2"
+
+[package]
+name = "luma-rgb"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native RGB controller with hardware-signal reactivity (Aquacomputer, GPU, CPU) and astronomical day/night brightness"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+hidapi = "2.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+sysinfo = "0.33"
+libloading = "0.8"
+tray-icon = "0.20"
+directories = "6.0"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

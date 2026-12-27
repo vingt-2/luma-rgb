@@ -1,0 +1,8 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.log
+luma_rgb_config.json
+.DS_Store
+Thumbs.db
