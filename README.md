@@ -4,11 +4,11 @@ A lightweight, native Rust desktop RGB lighting controller with hardware-signal 
 
 ## Install
 
-Download **`LumaRGB-Setup.exe`** from the [Releases](https://github.com/vingt-2/luma-rgb/releases) page and run it:
+Download **`LumaRGB-x64.msi`** from the [Releases](https://github.com/vingt-2/luma-rgb/releases) page and run it:
 
-- Installs cleanly to `%LOCALAPPDATA%\Programs\LumaRGB` (no administrator privileges required)
-- Optional Start Menu shortcut, Desktop shortcut, user `PATH` entry, and auto-start minimized to the system tray
-- Registers cleanly in Windows **Installed Apps** with a built-in GUI uninstaller
+- Standard Microsoft Windows Installer (`.msi`) executed natively by `msiexec.exe`
+- Per-user install to `%LOCALAPPDATA%\Programs\LumaRGB` (no administrator privileges required)
+- Adds a Start Menu shortcut, user `PATH` entry, and clean Windows **Installed Apps** uninstallation
 
 You can also download the standalone portable **`luma-rgb.exe`** from Releases.
 
@@ -40,12 +40,14 @@ You can also download the standalone portable **`luma-rgb.exe`** from Releases.
 cargo test
 cargo build --release
 
-# 2. Build the self-contained Windows GUI installer (embeds compressed luma-rgb.exe)
-cargo build --release -p luma-rgb-setup
+# 2. Build the Windows MSI installer (requires .NET SDK + WiX v5)
+dotnet tool install --global wix --version 5.0.2
+wix extension add -g WixToolset.UI.wixext/5.0.2
+wix build installer\LumaRGB.wxs -ext WixToolset.UI.wixext -arch x64 -o dist\LumaRGB-x64.msi
 
 # Outputs:
 #   target\release\luma-rgb.exe
-#   target\release\LumaRGB-Setup.exe
+#   dist\LumaRGB-x64.msi
 ```
 
 ## CLI Diagnostics

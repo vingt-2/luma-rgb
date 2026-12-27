@@ -49,36 +49,6 @@ pub struct AsrockPolychromeUsb {
     direct_mode_active: bool,
 }
 
-fn read_motherboard_name() -> String {
-    #[cfg(windows)]
-    {
-        // Try reading motherboard product name from registry (fast, no WMI/shell overhead)
-        // Fallback cleanly to "ASRock Polychrome USB"
-        use std::process::Command;
-        if let Ok(out) = Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\HARDWARE\DESCRIPTION\System\BIOS",
-                "/v",
-                "BaseBoardProduct",
-            ])
-            .output()
-        {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                for line in text.lines() {
-                    if let Some(idx) = line.find("REG_SZ") {
-                        let prod = line[idx + 6..].trim();
-                        if !prod.is_empty() {
-                            return format!("ASRock {prod}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-    "ASRock Polychrome USB".to_string()
-}
-
 pub fn discover(api: &HidApi) -> Result<Vec<AsrockPolychromeUsb>, String> {
     let mut found = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
@@ -89,8 +59,18 @@ pub fn discover(api: &HidApi) -> Result<Vec<AsrockPolychromeUsb>, String> {
             if !seen_paths.insert(path_str.clone()) {
                 continue;
             }
+            let hid_product = info
+                .product_string()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let display_name = if hid_product.is_empty() || hid_product.eq_ignore_ascii_case("LED Controller") {
+                "ASRock Polychrome USB".to_string()
+            } else {
+                format!("ASRock {hid_product}")
+            };
             match info.open_device(api) {
-                Ok(dev) => match AsrockPolychromeUsb::init(dev, path_str) {
+                Ok(dev) => match AsrockPolychromeUsb::init(dev, path_str, display_name) {
                     Ok(ctrl) => found.push(ctrl),
                     Err(e) => log::warn!("ASRock Polychrome init failed: {e}"),
                 },
@@ -107,8 +87,7 @@ pub fn discover(api: &HidApi) -> Result<Vec<AsrockPolychromeUsb>, String> {
 }
 
 impl AsrockPolychromeUsb {
-    fn init(dev: HidDevice, path: String) -> Result<Self, String> {
-        let name = read_motherboard_name();
+    fn init(dev: HidDevice, path: String, name: String) -> Result<Self, String> {
         let mut ctrl = Self {
             dev,
             id: format!("asrock_usb:{}", path.chars().rev().take(12).collect::<String>()),

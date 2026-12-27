@@ -1,11 +1,6 @@
-[workspace]
-members = [".", "installer"]
-default-members = ["."]
-resolver = "2"
-
 [package]
 name = "luma-rgb"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight native RGB controller with hardware-signal reactivity (Aquacomputer, GPU, CPU) and astronomical day/night brightness"
 
@@ -23,7 +18,9 @@ directories = "6.0"
 log = "0.4"
 env_logger = "0.11"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
-strip = true

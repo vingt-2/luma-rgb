@@ -30,8 +30,15 @@ jobs:
       - name: Build LumaRGB (release)
         run: cargo build --release
 
-      - name: Build LumaRGB-Setup.exe (native GUI installer)
-        run: cargo build --release -p luma-rgb-setup
+      - name: Install WiX Toolset v5
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+
+      - name: Build Windows MSI Installer
+        run: |
+          mkdir -p dist
+          wix build installer/LumaRGB.wxs -ext WixToolset.UI.wixext -arch x64 -o dist/LumaRGB-x64.msi
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -39,7 +46,7 @@ jobs:
           name: luma-rgb-windows-x64
           path: |
             target/release/luma-rgb.exe
-            target/release/LumaRGB-Setup.exe
+            dist/LumaRGB-x64.msi
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -47,5 +54,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            target/release/LumaRGB-Setup.exe
+            dist/LumaRGB-x64.msi
             target/release/luma-rgb.exe

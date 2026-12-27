@@ -1,0 +1,54 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+      Name="LumaRGB"
+      Manufacturer="LumaRGB"
+      Version="0.1.1"
+      UpgradeCode="8E3B9C1A-4D72-4F81-9E5A-2B1C7D0F4A91"
+      Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="LumaIcon.ico" SourceFile="assets\luma-rgb.ico" />
+    <Property Id="ARPPRODUCTICON" Value="LumaIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vingt-2/luma-rgb" />
+
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="installer\license.rtf" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="LumaRGB" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="MainFeature" Title="LumaRGB" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="3F6C2B90-7A1E-4C1B-92B4-9E15D47A1201">
+        <File Id="LumaRgbExe" Source="target\release\luma-rgb.exe" KeyPath="yes" />
+        <Shortcut Id="StartMenuShortcut"
+                  Directory="ProgramMenuFolder"
+                  Name="LumaRGB"
+                  Description="LumaRGB — Hardware RGB Lighting Controller"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="LumaIcon.ico"
+                  Advertise="no" />
+        <Environment Id="PathEnv"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="no" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
