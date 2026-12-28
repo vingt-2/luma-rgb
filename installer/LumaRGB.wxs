@@ -3,7 +3,7 @@
   <Package
       Name="LumaRGB"
       Manufacturer="LumaRGB"
-      Version="0.1.1"
+      Version="0.1.2"
       UpgradeCode="8E3B9C1A-4D72-4F81-9E5A-2B1C7D0F4A91"
       Scope="perUser">
 

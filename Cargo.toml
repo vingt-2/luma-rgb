@@ -1,6 +1,6 @@
 [package]
 name = "luma-rgb"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Lightweight native RGB controller with hardware-signal reactivity (Aquacomputer, GPU, CPU) and astronomical day/night brightness"
 

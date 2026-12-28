@@ -1,5 +1,5 @@
 use crate::config::{DayNightConfig, DayNightOverride, NightModeType};
-use chrono::{DateTime, Datelike, Local, Timelike};
+use chrono::{DateTime, Datelike, Local, Offset, TimeZone, Timelike};
 
 pub struct CityPreset {
     pub name: &'static str,
@@ -39,8 +39,12 @@ pub struct SolarStatus {
 
 /// Computes sunrise and sunset local hours (0..24) using the NOAA solar equations.
 /// Returns `(Option<sunrise_hour>, Option<sunset_hour>, current_elevation_deg)`.
-pub fn compute_solar_times(now: DateTime<Local>, lat_deg: f64, lon_deg: f64) -> (Option<f32>, Option<f32>, f32) {
-    let tz_offset_hours = now.offset().local_minus_utc() as f64 / 3600.0;
+pub fn compute_solar_times<Tz: TimeZone>(
+    now: DateTime<Tz>,
+    lat_deg: f64,
+    lon_deg: f64,
+) -> (Option<f32>, Option<f32>, f32) {
+    let tz_offset_hours = now.offset().fix().local_minus_utc() as f64 / 3600.0;
     let day_of_year = now.ordinal() as f64;
     let local_hour = now.hour() as f64
         + now.minute() as f64 / 60.0
@@ -254,11 +258,13 @@ pub fn format_hour(h: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::FixedOffset;
 
     #[test]
     fn seattle_winter_solar_times_sane() {
-        let dt = Local.with_ymd_and_hms(2026, 12, 27, 15, 0, 0).unwrap();
+        // Fixed to Pacific time so the result does not depend on the machine running the test
+        let pst = FixedOffset::west_opt(8 * 3600).unwrap();
+        let dt = pst.with_ymd_and_hms(2026, 12, 27, 15, 0, 0).unwrap();
         let (sr, ss, _elev) = compute_solar_times(dt, 47.6062, -122.3321);
         let sr = sr.expect("sunrise exists");
         let ss = ss.expect("sunset exists");
