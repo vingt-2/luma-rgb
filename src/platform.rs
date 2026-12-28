@@ -57,6 +57,35 @@ mod imp {
         fn GetModuleHandleW(name: *const u16) -> Handle;
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *const u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            val_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn GetMessageW(msg: *mut Msg, hwnd: Handle, min: u32, max: u32) -> i32;
@@ -101,6 +130,104 @@ mod imp {
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
     const ASFW_ANY: u32 = u32::MAX;
     const GWLP_USERDATA: i32 = -21;
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE_NAME: &str = "LumaRGB";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    pub fn format_startup_command(exe: &std::path::Path) -> String {
+        format!("\"{}\" --minimized", exe.display())
+    }
+
+    /// Returns true if `HKCU\...\Run\LumaRGB` is currently configured.
+    pub fn is_auto_start_enabled() -> bool {
+        let subkey = to_wide(RUN_SUBKEY);
+        let name = to_wide(RUN_VALUE_NAME);
+        unsafe {
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut val_type: u32 = 0;
+            let mut len: u32 = 0;
+            let res = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                null(),
+                &mut val_type,
+                null_mut(),
+                &mut len,
+            );
+            RegCloseKey(hkey);
+            res == ERROR_SUCCESS && val_type == REG_SZ && len > 2
+        }
+    }
+
+    /// Adds or removes `HKCU\...\Run\LumaRGB` so Windows launches LumaRGB minimized at login.
+    pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+        let cmd = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not resolve executable path: {e}"))?;
+            Some(to_wide(&format_startup_command(&exe)))
+        } else {
+            None
+        };
+        let subkey = to_wide(RUN_SUBKEY);
+        let name = to_wide(RUN_VALUE_NAME);
+        unsafe {
+            let mut hkey: isize = 0;
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if open_res != ERROR_SUCCESS {
+                return Err(format!("Could not open Run registry key (error {open_res})"));
+            }
+
+            let op_res = if let Some(cmd) = cmd {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    cmd.as_ptr() as *const u8,
+                    (cmd.len() * std::mem::size_of::<u16>()) as u32,
+                )
+            } else {
+                let del = RegDeleteValueW(hkey, name.as_ptr());
+                if del == ERROR_FILE_NOT_FOUND {
+                    ERROR_SUCCESS
+                } else {
+                    del
+                }
+            };
+
+            RegCloseKey(hkey);
+            if op_res != ERROR_SUCCESS {
+                return Err(format!("Could not update login startup entry (error {op_res})"));
+            }
+            Ok(())
+        }
+    }
 
     /// Owns the named event that marks this process as the running instance.
     pub struct InstanceGuard {
@@ -365,6 +492,18 @@ mod imp {
 
     pub fn wake_thread(_thread_id: u32) {}
 
+    pub fn format_startup_command(exe: &std::path::Path) -> String {
+        format!("\"{}\" --minimized", exe.display())
+    }
+
+    pub fn is_auto_start_enabled() -> bool {
+        false
+    }
+
+    pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
+        Err("Login startup is only supported on Windows".to_string())
+    }
+
     pub fn pump_until(done: impl Fn() -> bool) {
         while !done() {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -382,5 +521,16 @@ mod tests {
     fn power_watcher_starts_and_stops_cleanly() {
         let watcher = PowerWatcher::start(|_| {}).expect("power watcher should initialize");
         drop(watcher);
+    }
+
+    #[test]
+    fn startup_command_quotes_path_and_starts_minimized() {
+        let cmd = format_startup_command(std::path::Path::new(
+            r"C:\Users\Test User\AppData\Local\Programs\LumaRGB\luma-rgb.exe",
+        ));
+        assert_eq!(
+            cmd,
+            r#""C:\Users\Test User\AppData\Local\Programs\LumaRGB\luma-rgb.exe" --minimized"#
+        );
     }
 }

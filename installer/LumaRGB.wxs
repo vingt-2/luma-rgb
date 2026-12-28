@@ -3,7 +3,7 @@
   <Package
       Name="LumaRGB"
       Manufacturer="LumaRGB"
-      Version="0.1.4"
+      Version="0.1.5"
       UpgradeCode="8E3B9C1A-4D72-4F81-9E5A-2B1C7D0F4A91"
       Scope="perUser">
 
@@ -48,6 +48,10 @@
                      Part="last"
                      Action="set"
                      System="no" />
+        <RemoveRegistryValue Id="RemoveAutoStart"
+                             Root="HKCU"
+                             Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                             Name="LumaRGB" />
       </Component>
     </ComponentGroup>
   </Fragment>

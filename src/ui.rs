@@ -5,6 +5,7 @@ use crate::config::{
 use crate::effects;
 use crate::engine::{EngineCommand, EngineSnapshot};
 use crate::hid_db::DriverSupport;
+use crate::platform;
 use crate::sensors::{SignalReading, TelemetryState};
 use crate::shared::Shared;
 use crate::solar::{self, CITY_PRESETS};
@@ -29,6 +30,8 @@ pub struct LumaApp {
     /// Selected zone key `<device_id>::<zone_name>` or None for Global Effect
     selected_zone_key: Option<String>,
     new_profile_name: String,
+    auto_start: bool,
+    auto_start_error: Option<String>,
     shared: Arc<Shared>,
     snapshot: Arc<RwLock<EngineSnapshot>>,
     telemetry: Arc<RwLock<TelemetryState>>,
@@ -51,6 +54,8 @@ impl LumaApp {
             tab: Tab::Lighting,
             selected_zone_key: None,
             new_profile_name: String::new(),
+            auto_start: platform::is_auto_start_enabled(),
+            auto_start_error: None,
             shared,
             snapshot,
             telemetry,
@@ -1393,6 +1398,34 @@ impl LumaApp {
                     .changed()
                 {
                     changed = true;
+                }
+                let mut start_on_login = self.auto_start;
+                if ui
+                    .checkbox(
+                        &mut start_on_login,
+                        "Start on Windows Login (minimized to tray)",
+                    )
+                    .on_hover_text(
+                        "Launches LumaRGB minimized in the system tray when you sign into Windows",
+                    )
+                    .changed()
+                {
+                    match platform::set_auto_start(start_on_login) {
+                        Ok(()) => {
+                            self.auto_start = start_on_login;
+                            self.auto_start_error = None;
+                        }
+                        Err(e) => {
+                            self.auto_start_error = Some(e);
+                        }
+                    }
+                }
+                if let Some(ref err) = self.auto_start_error {
+                    ui.label(
+                        RichText::new(err)
+                            .small()
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    );
                 }
                 if ui
                     .checkbox(
