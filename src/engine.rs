@@ -25,6 +25,10 @@ pub enum EngineCommand {
         new_count: usize,
     },
     SetPaused(bool),
+    /// Sent on Windows sleep or shutdown; blacks out LEDs if configured and replies on `Sender<()>`.
+    Suspend(Sender<()>),
+    /// Sent after Windows wakes from sleep; resumes rendering and forces an immediate resend.
+    Resume,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +116,7 @@ fn run_engine_loop(
 ) {
     let mut manager = DeviceManager::new();
     let mut paused = false;
+    let mut suspended = false;
 
     // Set while the OpenRGB address is being edited; scanning waits until typing stops.
     let mut bridge_rescan_at: Option<Instant> = None;
@@ -151,14 +156,35 @@ fn run_engine_loop(
                 EngineCommand::SetPaused(p) => {
                     paused = p;
                 }
+                EngineCommand::Suspend(ack) => {
+                    suspended = true;
+                    if cfg.turn_off_on_sleep_or_shutdown {
+                        manager.log("System sleeping/shutting down — turning off LEDs");
+                        for dev in &mut manager.devices {
+                            dev.turn_off();
+                        }
+                    }
+                    let _ = ack.send(());
+                }
+                EngineCommand::Resume => {
+                    if suspended {
+                        suspended = false;
+                        manager.log("System resumed — restoring lighting");
+                        for dev in &mut manager.devices {
+                            dev.invalidate();
+                        }
+                    }
+                }
             }
         }
 
-        if bridge_rescan_at.is_some_and(|t| Instant::now() >= t) {
-            bridge_rescan_at = None;
-            manager.rescan(&[Backend::OpenRgb], &cfg);
+        if !suspended {
+            if bridge_rescan_at.is_some_and(|t| Instant::now() >= t) {
+                bridge_rescan_at = None;
+                manager.rescan(&[Backend::OpenRgb], &cfg);
+            }
+            manager.poll(&cfg);
         }
-        manager.poll(&cfg);
 
         let time_s = start_time.elapsed().as_secs_f32();
         let solar_status = solar::evaluate(&cfg.day_night, Local::now());
@@ -207,7 +233,7 @@ fn run_engine_loop(
                 }
             }
 
-            if !paused {
+            if !paused && !suspended {
                 dev.send(frame);
             }
 

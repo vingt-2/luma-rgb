@@ -393,6 +393,32 @@ impl RgbDevice for AsrockPolychromeUsb {
         Ok(())
     }
 
+    fn turn_off(&mut self) -> Result<(), String> {
+        // 1. Blank the Direct Mode per-LED buffer so LEDs go dark immediately.
+        let total = self.descriptor().total_leds();
+        let _ = self.apply_leds(&vec![Rgb::BLACK; total]);
+
+        // 2. Restore hardware RG-swap and switch every zone to hardware MODE_OFF (0x00),
+        //    so onboard chipset/PCB LEDs powered by +5VSB stay completely dark during S3/S4/S5
+        //    instead of freezing on the last Direct Mode frame or reverting to Rainbow.
+        if self.config_table[8] != 0 {
+            let _ = self.write_header(CFG_RGSWAP, &[self.config_table[8]]);
+        }
+        let mut first_err: Option<String> = None;
+        for z_idx in 0..self.zones.len() {
+            if let Err(e) = self.write_static_zone(z_idx, Rgb::BLACK) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        self.direct_mode_active = false;
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn resize_zone(&mut self, zone_idx: usize, new_count: usize) -> Result<(), String> {
         let z = self
             .zones

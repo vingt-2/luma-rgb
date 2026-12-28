@@ -177,6 +177,25 @@ fn main() -> eframe::Result<()> {
         let shared = Arc::clone(&shared);
         instance.listen(move || shared.request_show());
     }
+    let _power_watcher = {
+        let shared = Arc::clone(&shared);
+        platform::PowerWatcher::start(move |ev| match ev {
+            platform::PowerEvent::Suspend => {
+                let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+                shared.send(engine::EngineCommand::Suspend(ack_tx));
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(1500));
+            }
+            platform::PowerEvent::Resume => {
+                shared.send(engine::EngineCommand::Resume);
+            }
+            platform::PowerEvent::Shutdown => {
+                let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+                shared.send(engine::EngineCommand::Suspend(ack_tx));
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(1500));
+                shared.request_quit();
+            }
+        })
+    };
 
     let mut result = Ok(());
     let mut open_window = !start_minimized || tray.is_none();

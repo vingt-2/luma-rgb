@@ -334,6 +334,7 @@ pub struct AppConfig {
     pub master_brightness: f32,
     pub fps: u32,
     pub minimize_to_tray: bool,
+    pub turn_off_on_sleep_or_shutdown: bool,
     pub enable_virtual_preview: bool,
     pub global_effect: EffectConfig,
     /// Key format: "<device_id>::<zone_name>"
@@ -389,6 +390,7 @@ impl Default for AppConfig {
             master_brightness: 1.0,
             fps: 25,
             minimize_to_tray: true,
+            turn_off_on_sleep_or_shutdown: true,
             enable_virtual_preview: false,
             global_effect: EffectConfig::default(),
             zone_overrides: BTreeMap::new(),

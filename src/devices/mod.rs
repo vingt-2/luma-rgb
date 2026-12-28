@@ -45,6 +45,11 @@ pub trait RgbDevice: Send {
     }
     /// Apply per-LED colors across all zones (length matches `descriptor().total_leds()`).
     fn apply_leds(&mut self, colors: &[Rgb]) -> Result<(), String>;
+    /// Turns all LEDs off (used before Windows sleep or shutdown).
+    fn turn_off(&mut self) -> Result<(), String> {
+        let count = self.descriptor().total_leds();
+        self.apply_leds(&vec![Rgb::BLACK; count])
+    }
     /// Resize an addressable zone if supported.
     fn resize_zone(&mut self, _zone_idx: usize, _new_count: usize) -> Result<(), String> {
         Err("Zone resizing not supported by this device".to_string())
@@ -145,6 +150,21 @@ impl ManagedDevice {
                 self.failing_since.get_or_insert_with(Instant::now);
             }
         }
+    }
+
+    /// Immediately turns all LEDs off (bypasses normal rate limits for sleep/shutdown).
+    pub fn turn_off(&mut self) {
+        if let Err(e) = self.driver.turn_off() {
+            log::warn!("Could not turn off {}: {e}", self.desc.name);
+        } else {
+            self.last_sent = vec![Rgb::BLACK; self.desc.total_leds()];
+        }
+    }
+
+    /// Forces the next rendered frame to be pushed even if unchanged (used after wake from sleep).
+    pub fn invalidate(&mut self) {
+        self.last_sent.clear();
+        self.last_attempt = None;
     }
 
     fn keeps_failing(&self) -> bool {
@@ -619,5 +639,46 @@ mod tests {
         let server = FakeServer::start(port);
         run_until(&mut m, &cfg, |m| m.devices.len() == 1);
         run_until(&mut m, &cfg, |_| server.updates() > 0);
+    }
+
+    #[test]
+    fn turn_off_and_invalidate_reset_device_state() {
+        let off_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let apply_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct Dummy {
+            off: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            apply: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl RgbDevice for Dummy {
+            fn descriptor(&self) -> DeviceDescriptor {
+                virtual_dev::VirtualRgbDevice::new().descriptor()
+            }
+            fn apply_leds(&mut self, _colors: &[Rgb]) -> Result<(), String> {
+                self.apply.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn turn_off(&mut self) -> Result<(), String> {
+                self.off.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let mut dev = ManagedDevice::new(
+            Backend::Virtual,
+            Dummy {
+                off: std::sync::Arc::clone(&off_calls),
+                apply: std::sync::Arc::clone(&apply_calls),
+            },
+        );
+        let n = dev.desc.total_leds();
+        dev.send(vec![Rgb::WHITE; n]);
+        assert_eq!(apply_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        dev.turn_off();
+        assert_eq!(off_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // After invalidate (wake from sleep), sending even BLACK pushes immediately
+        dev.invalidate();
+        dev.send(vec![Rgb::BLACK; n]);
+        assert_eq!(apply_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

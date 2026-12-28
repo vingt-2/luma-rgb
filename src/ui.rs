@@ -1387,6 +1387,15 @@ impl LumaApp {
                 }
                 if ui
                     .checkbox(
+                        &mut self.cfg.turn_off_on_sleep_or_shutdown,
+                        "Turn off LEDs on Sleep / Shutdown",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
                         &mut self.cfg.enable_virtual_preview,
                         "Enable Virtual 24-LED Preview Strip",
                     )

@@ -82,6 +82,11 @@ impl Shared {
         self.quit.load(Ordering::SeqCst)
     }
 
+    pub fn request_quit(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
     pub fn apply_tray_action(&self, action: TrayAction) {
         match action {
             TrayAction::ShowWindow => return self.request_show(),
