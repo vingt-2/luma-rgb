@@ -152,14 +152,14 @@ impl ManagedDevice {
             .is_some_and(|t| t.elapsed() >= timing::LOST_AFTER)
     }
 
-    /// Worked before but stopped: worth reopening.
+    /// Worked before (or is a network OpenRGB device) and stopped: worth reopening.
     fn is_lost(&self) -> bool {
-        self.worked && self.keeps_failing()
+        (self.worked || self.backend == Backend::OpenRgb) && self.keeps_failing()
     }
 
-    /// Never accepted a single frame.
+    /// Local HID device that never accepted a single frame.
     fn is_refusing(&self) -> bool {
-        !self.worked && self.keeps_failing()
+        !self.worked && self.backend != Backend::OpenRgb && self.keeps_failing()
     }
 }
 
@@ -189,8 +189,8 @@ pub struct DeviceManager {
     /// Devices that have been found, so ones that disappear can be looked for again.
     expected: BTreeMap<String, Backend>,
     openrgb_connected: bool,
-    next_retry: Instant,
-    retry_delay: Duration,
+    /// Independent reconnect backoff per backend so an offline OpenRGB server cannot delay HID recovery.
+    retry_state: BTreeMap<Backend, (Instant, Duration)>,
 }
 
 impl DeviceManager {
@@ -207,8 +207,7 @@ impl DeviceManager {
             rescan_after: BTreeSet::new(),
             expected: BTreeMap::new(),
             openrgb_connected: false,
-            next_retry: Instant::now(),
-            retry_delay: timing::FIRST_RETRY,
+            retry_state: BTreeMap::new(),
         }
     }
 
@@ -226,7 +225,9 @@ impl DeviceManager {
     pub fn rescan(&mut self, backends: &[Backend], cfg: &AppConfig) {
         self.devices.retain(|d| !backends.contains(&d.backend));
         self.expected.retain(|_, b| !backends.contains(b));
-        self.retry_delay = timing::FIRST_RETRY;
+        for b in backends {
+            self.retry_state.remove(b);
+        }
         self.start_scan(backends, cfg, false);
     }
 
@@ -365,23 +366,41 @@ impl DeviceManager {
         if cfg.openrgb_bridge.enabled && !self.openrgb_connected {
             missing.insert(Backend::OpenRgb);
         }
-        missing.retain(|b| !self.scanning.contains(b));
 
-        if missing.is_empty() {
-            if self.scanning.is_empty() {
-                self.retry_delay = timing::FIRST_RETRY;
+        // Reset backoff for any backend that is healthy and idle.
+        for b in Backend::ALL {
+            if !missing.contains(&b) && !self.scanning.contains(&b) {
+                self.retry_state.remove(&b);
             }
+        }
+
+        missing.retain(|b| !self.scanning.contains(b));
+        if missing.is_empty() {
             return;
         }
-        if Instant::now() < self.next_retry {
+
+        let now = Instant::now();
+        let mut due_backends = Vec::new();
+        for b in missing {
+            let (next_at, delay) = self
+                .retry_state
+                .get(&b)
+                .copied()
+                .unwrap_or((now, timing::FIRST_RETRY));
+            if now >= next_at {
+                due_backends.push(b);
+                let next_delay = (delay * 2).min(timing::MAX_RETRY);
+                self.retry_state.insert(b, (now + delay, next_delay));
+            }
+        }
+
+        if due_backends.is_empty() {
             return;
         }
-        self.next_retry = Instant::now() + self.retry_delay;
-        self.retry_delay = (self.retry_delay * 2).min(timing::MAX_RETRY);
 
         let (lost, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.devices)
             .into_iter()
-            .partition(|d| d.is_lost());
+            .partition(|d| d.is_lost() && due_backends.contains(&d.backend));
         self.devices = kept;
         for dev in &lost {
             self.log(format!(
@@ -391,8 +410,7 @@ impl DeviceManager {
             ));
         }
         drop(lost); // close the handles before reopening
-        let missing: Vec<Backend> = missing.into_iter().collect();
-        self.start_scan(&missing, cfg, true);
+        self.start_scan(&due_backends, cfg, true);
     }
 
     pub fn resize_zone(&mut self, device_id: &str, zone_idx: usize, new_count: usize) {
@@ -571,5 +589,35 @@ mod tests {
         server.announce_list_change();
         run_until(&mut m, &cfg, |_| server.connections() >= 2);
         run_until(&mut m, &cfg, |m| m.devices.len() == 1);
+    }
+
+    #[test]
+    fn openrgb_recovers_even_when_first_frame_fails() {
+        let server = FakeServer::start(0);
+        let port = server.port;
+        let mut cfg = AppConfig::default();
+        cfg.openrgb_bridge.enabled = true;
+        cfg.openrgb_bridge.port = port;
+
+        let mut m = DeviceManager::new();
+        m.rescan(&[Backend::OpenRgb], &cfg);
+        // Wait until discovered, without sending a single LED frame yet (`worked == false`)
+        let start = Instant::now();
+        while m.devices.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            m.poll(&cfg);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!m.devices[0].worked);
+
+        // Kill server before any frame ever succeeded
+        server.stop();
+        run_until(&mut m, &cfg, |m| m.devices.is_empty());
+        run_until(&mut m, &cfg, |m| m.openrgb_status.starts_with("Offline"));
+
+        // Server returns -> must reconnect cleanly
+        let server = FakeServer::start(port);
+        run_until(&mut m, &cfg, |m| m.devices.len() == 1);
+        run_until(&mut m, &cfg, |_| server.updates() > 0);
     }
 }

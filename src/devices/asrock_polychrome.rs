@@ -113,6 +113,19 @@ fn remembered_rgswap(path: &Path, id: &str, reported: u8) -> u8 {
     reported
 }
 
+/// ASRock Polychrome USB echoes the requested config table ID in `resp[3]`
+/// (for example `[00, 00, 00, 02, ...]`). Reject mismatched/interleaved replies
+/// so another process or late direct-mode packet cannot produce bogus 0-LED zones.
+fn validate_header_reply(cfg: u8, resp: &[u8; 64]) -> Result<(), String> {
+    if resp[3] != cfg {
+        return Err(format!(
+            "ASRock header reply mismatch (expected cfg 0x{cfg:02X}, got 0x{:02X})",
+            resp[3]
+        ));
+    }
+    Ok(())
+}
+
 /// LED count to store for a requested size. The controller uses 30 for "no such zone", so a
 /// 30-LED strip is driven as 31; the extra LED does not exist and is harmless.
 fn storable_led_count(requested: usize) -> u8 {
@@ -188,7 +201,9 @@ impl AsrockPolychromeUsb {
         let mut buf = [0u8; 65];
         buf[0x01] = CMD_READ_HEADER;
         buf[0x03] = cfg;
-        self.xfer(&buf)
+        let resp = self.xfer(&buf)?;
+        validate_header_reply(cfg, &resp)?;
+        Ok(resp)
     }
 
     fn write_header(&self, cfg: u8, data: &[u8]) -> Result<(), String> {
@@ -278,6 +293,15 @@ impl AsrockPolychromeUsb {
         buf[0x01] = CMD_COMMIT;
         self.xfer(&buf)?;
         Ok(())
+    }
+}
+
+impl Drop for AsrockPolychromeUsb {
+    fn drop(&mut self) {
+        // Restore the controller's hardware RG-swap mask so other tools see the board's real setting.
+        if self.direct_mode_active && self.config_table[8] != 0 {
+            let _ = self.write_header(CFG_RGSWAP, &[self.config_table[8]]);
+        }
     }
 }
 
@@ -410,5 +434,19 @@ mod tests {
         assert_eq!(remembered_rgswap(&path, "a", 0), 0x70);
         assert_eq!(remembered_rgswap(&path, "b", 0), 0);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn header_reply_validation_catches_interleaved_packets() {
+        let mut ok = [0u8; 64];
+        ok[3] = CFG_LEDCOUNT;
+        assert!(validate_header_reply(CFG_LEDCOUNT, &ok).is_ok());
+
+        let mut wrong = [0u8; 64];
+        wrong[3] = 0xFF; // direct-mode reply
+        assert!(validate_header_reply(CFG_LEDCOUNT, &wrong).is_err());
+
+        let zeroed = [0u8; 64];
+        assert!(validate_header_reply(CFG_LEDCOUNT, &zeroed).is_err());
     }
 }

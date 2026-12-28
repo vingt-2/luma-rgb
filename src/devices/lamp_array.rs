@@ -22,12 +22,12 @@ const USAGE_AUTONOMOUS_MODE: u16 = 0x71;
 
 const FLAG_UPDATE_COMPLETE: u8 = 0x01;
 
-/// One value inside a feature report. `offset` counts bytes from the report ID.
+/// One value inside a feature report. `bit_offset` counts bits after the report ID byte.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Field {
     usage: u16,
-    offset: usize,
-    size: usize,
+    bit_offset: usize,
+    bit_size: usize,
 }
 
 /// A feature report belonging to one LampArray collection.
@@ -49,15 +49,41 @@ impl Report {
 
     fn read(&self, usage: u16, data: &[u8]) -> Option<u32> {
         let f = self.first(usage)?;
-        let bytes = data.get(f.offset..f.offset + f.size)?;
-        Some(bytes.iter().rev().fold(0, |acc, b| (acc << 8) | u32::from(*b)))
+        if f.bit_size == 0 || f.bit_size > 32 {
+            return None;
+        }
+        let byte_off = 1 + f.bit_offset / 8;
+        let bit_in_byte = f.bit_offset % 8;
+        if bit_in_byte == 0 && f.bit_size % 8 == 0 {
+            let n = f.bit_size / 8;
+            let bytes = data.get(byte_off..byte_off + n)?;
+            Some(bytes.iter().rev().fold(0, |acc, b| (acc << 8) | u32::from(*b)))
+        } else if bit_in_byte + f.bit_size <= 8 {
+            let byte = *data.get(byte_off)?;
+            let mask = ((1u32 << f.bit_size) - 1) as u8;
+            Some(u32::from((byte >> bit_in_byte) & mask))
+        } else {
+            None
+        }
     }
 }
 
 fn put(buf: &mut [u8], field: Field, value: u32) {
-    let bytes = value.to_le_bytes();
-    let n = field.size.min(4);
-    buf[field.offset..field.offset + n].copy_from_slice(&bytes[..n]);
+    if field.bit_size == 0 || field.bit_size > 32 {
+        return;
+    }
+    let byte_off = 1 + field.bit_offset / 8;
+    let bit_in_byte = field.bit_offset % 8;
+    if bit_in_byte == 0 && field.bit_size % 8 == 0 {
+        let n = (field.bit_size / 8).min(4);
+        let bytes = value.to_le_bytes();
+        if byte_off + n <= buf.len() {
+            buf[byte_off..byte_off + n].copy_from_slice(&bytes[..n]);
+        }
+    } else if bit_in_byte + field.bit_size <= 8 && byte_off < buf.len() {
+        let mask = ((1u32 << field.bit_size) - 1) as u8;
+        buf[byte_off] = (buf[byte_off] & !(mask << bit_in_byte)) | (((value as u8) & mask) << bit_in_byte);
+    }
 }
 
 /// Report IDs and field positions. The LampArray standard leaves both up to the device, so
@@ -154,10 +180,18 @@ fn parse_report(desc: &[u8], collection: u16) -> Option<Report> {
                         id: g.id,
                         ..Default::default()
                     });
-                    if start % 8 != 0 || g.size_bits % 8 != 0 || g.id != report.id {
+                    if g.size_bits == 0 || g.size_bits > 32 || g.id != report.id {
                         return None;
                     }
                     for i in 0..g.count {
+                        let bit_offset = start + i * g.size_bits;
+                        let bit_in_byte = bit_offset % 8;
+                        // Allow byte-aligned 1..4 byte fields and sub-byte bit fields (e.g. 1-bit HUTRR84 flags).
+                        let valid_layout = (bit_in_byte == 0 && g.size_bits % 8 == 0)
+                            || (bit_in_byte + g.size_bits <= 8);
+                        if !valid_layout {
+                            return None;
+                        }
                         // A usage list shorter than the count repeats its last entry.
                         let Some((page, usage)) = usages.get(i).or(usages.last()) else {
                             break;
@@ -165,8 +199,8 @@ fn parse_report(desc: &[u8], collection: u16) -> Option<Report> {
                         if page.unwrap_or(g.page) == HID_USAGE_PAGE_LIGHTING {
                             report.fields.push(Field {
                                 usage: *usage,
-                                offset: 1 + (start + i * g.size_bits) / 8,
-                                size: g.size_bits / 8,
+                                bit_offset,
+                                bit_size: g.size_bits,
                             });
                         }
                     }
@@ -238,7 +272,13 @@ fn open(
         .map_err(|e| e.to_string())?;
     let layout = Layout::parse(&desc[..n]).ok_or("unsupported report layout")?;
 
-    let mut attrs = vec![0u8; layout.attributes.len.max(65)];
+    let max_report_len = layout
+        .attributes
+        .len
+        .max(layout.multi_update.len)
+        .max(layout.control.len)
+        .max(65);
+    let mut attrs = vec![0u8; max_report_len];
     attrs[0] = layout.attributes.id;
     let n = dev
         .get_feature_report(&mut attrs)
@@ -442,5 +482,41 @@ mod tests {
         for n in 0..d.len() - 2 {
             assert!(Layout::parse(&d[..n]).is_none(), "accepted {n} bytes");
         }
+    }
+
+    #[test]
+    fn hutrr84_one_bit_flags_are_supported() {
+        // Standard USB-IF HUTRR84 layout where LampUpdateFlags and AutonomousMode are 1-bit + 7-bit pad
+        let mut d = vec![
+            0x05, 0x59, 0x09, 0x01, 0xa1, 0x01,
+            // Attributes report (ID 1): LampCount (16-bit)
+            0x09, 0x02, 0xa1, 0x02, 0x85, 0x01, 0x09, 0x03, 0x75, 0x10, 0x95, 0x01, 0xb1, 0x03, 0xc0,
+            // MultiUpdate report (ID 5): LampCount (8), LampUpdateFlags (1-bit) + 7-bit pad, 2x LampId (16), 2x RGBI (8)
+            0x09, 0x50, 0xa1, 0x02, 0x85, 0x05,
+            0x09, 0x03, 0x75, 0x08, 0x95, 0x01, 0xb1, 0x02,
+            0x09, 0x55, 0x75, 0x01, 0x95, 0x01, 0xb1, 0x02,
+            0x75, 0x07, 0x95, 0x01, 0xb1, 0x03, // 7-bit constant padding
+            0x09, 0x21, 0x75, 0x10, 0x95, 0x02, 0xb1, 0x02,
+        ];
+        for _ in 0..2 {
+            d.extend([0x09, 0x51, 0x09, 0x52, 0x09, 0x53, 0x09, 0x54]);
+        }
+        d.extend([
+            0x75, 0x08, 0x95, 0x08, 0xb1, 0x02, 0xc0,
+            // Control report (ID 7): AutonomousMode (1-bit) + 7-bit pad
+            0x09, 0x70, 0xa1, 0x02, 0x85, 0x07,
+            0x09, 0x71, 0x75, 0x01, 0x95, 0x01, 0xb1, 0x02,
+            0x75, 0x07, 0x95, 0x01, 0xb1, 0x03,
+            0xc0, 0xc0,
+        ]);
+
+        let l = Layout::parse(&d).expect("HUTRR84 1-bit descriptor should parse");
+        assert_eq!(l.multi_update.len, 1 + 1 + 1 + 4 + 8);
+        assert_eq!(l.control.len, 2);
+
+        let out = build_updates(&l.multi_update, 2, &[Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(&out[0][..3], &[5, 2, 1]); // id=5, count=2, flags bit 0 = 1
+        assert_eq!(&out[0][7..15], &[10, 20, 30, 255, 40, 50, 60, 255]);
     }
 }
