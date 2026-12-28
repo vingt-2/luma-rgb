@@ -287,7 +287,8 @@ fn parse_status_report(aqc: &mut OpenAqc, data: &[u8], state: &mut TelemetryStat
     // Flow sensor (dL/h -> L/h)
     if let Some(off) = aqc.spec.flow_offset {
         if let Some(raw) = be16(data, off) {
-            if raw != SENSOR_NA && raw > 0 {
+            // Zero is a real reading: it means the coolant stopped.
+            if raw != SENSOR_NA {
                 let lph = raw as f32 / 10.0;
                 let id = format!("aquacomputer:{slug}:flow");
                 state.upsert(&id, src, "Coolant Flow", "L/h", lph);
@@ -298,8 +299,9 @@ fn parse_status_report(aqc: &mut OpenAqc, data: &[u8], state: &mut TelemetryStat
     // Fan RPMs and power
     for (idx, &fan_off) in aqc.spec.fan_offsets.iter().enumerate() {
         if let Some(rpm) = be16(data, fan_off + aqc.spec.fan_speed_rel) {
-            if rpm > 0 && rpm < 30000 {
-                let id = format!("aquacomputer:{slug}:fan{}_rpm", idx + 1);
+            let id = format!("aquacomputer:{slug}:fan{}_rpm", idx + 1);
+            // Empty headers always read 0, so only report 0 for a fan that has been seen spinning.
+            if rpm < 30000 && (rpm > 0 || state.signals.contains_key(&id)) {
                 let label = if slug == "d5next" && idx == 0 {
                     "Pump Speed".to_string()
                 } else {
@@ -311,8 +313,8 @@ fn parse_status_report(aqc: &mut OpenAqc, data: &[u8], state: &mut TelemetryStat
         if let Some(pwr_rel) = aqc.spec.fan_power_rel {
             if let Some(raw_p) = be16(data, fan_off + pwr_rel) {
                 let watts = raw_p as f32 / 100.0;
-                if watts > 0.05 && watts < 200.0 {
-                    let id = format!("aquacomputer:{slug}:fan{}_power", idx + 1);
+                let id = format!("aquacomputer:{slug}:fan{}_power", idx + 1);
+                if watts < 200.0 && (watts > 0.05 || state.signals.contains_key(&id)) {
                     let label = format!("Fan {} Power", idx + 1);
                     state.upsert(&id, src, &label, "W", watts);
                 }

@@ -64,6 +64,7 @@ pub struct RgbEngine {
     pub cmd_tx: Sender<EngineCommand>,
     pub snapshot: Arc<RwLock<EngineSnapshot>>,
     stop_flag: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl RgbEngine {
@@ -75,7 +76,7 @@ impl RgbEngine {
         let snap_bg = Arc::clone(&snapshot);
         let stop_bg = Arc::clone(&stop_flag);
 
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("rgb-engine".to_string())
             .spawn(move || {
                 run_engine_loop(initial_cfg, cmd_rx, telemetry, snap_bg, stop_bg);
@@ -86,6 +87,7 @@ impl RgbEngine {
             cmd_tx,
             snapshot,
             stop_flag,
+            thread: Some(thread),
         }
     }
 }
@@ -93,6 +95,10 @@ impl RgbEngine {
 impl Drop for RgbEngine {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        // Let the current frame finish so the controller is not left with half an update.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -183,6 +189,7 @@ fn run_engine_loop(
 
         for dev in &mut manager.devices {
             let mut frame = Vec::with_capacity(dev.desc.total_leds());
+            let mut preview = Vec::with_capacity(dev.desc.total_leds());
             for z in &dev.desc.zones {
                 let key = format!("{}::{}", dev.desc.id, z.name);
                 let eff = cfg
@@ -200,13 +207,18 @@ fn run_engine_loop(
                     signal_bright_mult,
                     disabled,
                 );
-                frame.extend(z_colors);
+                preview.extend_from_slice(&z_colors);
+                if cfg.swapped_rg_zones.contains(&key) {
+                    frame.extend(z_colors.into_iter().map(|c| Rgb::new(c.g, c.r, c.b)));
+                } else {
+                    frame.extend(z_colors);
+                }
             }
 
             if !paused && frame != dev.last_sent {
                 match dev.driver.apply_leds(&frame) {
                     Ok(()) => {
-                        dev.last_sent = frame.clone();
+                        dev.last_sent = frame;
                         dev.last_error = None;
                     }
                     Err(e) => {
@@ -215,7 +227,7 @@ fn run_engine_loop(
                 }
             }
 
-            previews.insert(dev.desc.id.clone(), frame);
+            previews.insert(dev.desc.id.clone(), preview);
             device_errors.insert(dev.desc.id.clone(), dev.last_error.clone());
         }
 

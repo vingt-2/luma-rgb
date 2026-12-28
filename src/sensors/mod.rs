@@ -72,28 +72,22 @@ impl TelemetryState {
         self.signals.get(signal_id).map(|s| s.value)
     }
 
-    /// Picks the best available temperature signal if the configured signal isn't present yet.
-    pub fn resolve_signal_value(&self, preferred_id: &str) -> Option<(String, f32, String)> {
-        if let Some(s) = self.signals.get(preferred_id) {
-            return Some((s.id.clone(), s.value, s.unit.clone()));
-        }
-        // Fallback priority: any Aquacomputer temp -> NVIDIA GPU temp -> CPU usage
-        if let Some(s) = self
-            .signals
-            .values()
-            .find(|s| s.id.starts_with("aquacomputer:") && s.unit == "°C")
-        {
-            return Some((s.id.clone(), s.value, s.unit.clone()));
-        }
-        if let Some(s) = self.signals.get("nvidia:gpu0:temp") {
-            return Some((s.id.clone(), s.value, s.unit.clone()));
-        }
+    /// Value of exactly the configured signal. Never substitutes another sensor: thresholds
+    /// chosen for coolant are meaningless for a GPU temperature or a CPU load.
+    pub fn resolve_signal_value(&self, signal_id: &str) -> Option<(String, f32, String)> {
         self.signals
-            .values()
-            .next()
+            .get(signal_id)
             .map(|s| (s.id.clone(), s.value, s.unit.clone()))
     }
+
+    /// Drops signals that stopped updating (unplugged device, disconnected probe).
+    pub fn drop_stale(&mut self, max_age: Duration) {
+        self.signals.retain(|_, s| s.updated_at.elapsed() <= max_age);
+    }
 }
+
+/// Every source reports about once per second, so this tolerates a few missed reports.
+const SIGNAL_MAX_AGE: Duration = Duration::from_secs(5);
 
 pub struct SensorHub {
     pub state: Arc<RwLock<TelemetryState>>,
@@ -138,6 +132,7 @@ impl SensorHub {
                         let gpu_sample = gpu.as_ref().and_then(|g| g.sample());
 
                         if let Ok(mut guard) = st.write() {
+                            guard.drop_stale(SIGNAL_MAX_AGE);
                             guard.upsert(
                                 "system:cpu_usage",
                                 "System",
@@ -197,5 +192,28 @@ impl SensorHub {
 impl Drop for SensorHub {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_signal_is_not_replaced_by_another_sensor() {
+        let mut t = TelemetryState::default();
+        t.upsert("system:cpu_usage", "System", "CPU Usage", "%", 90.0);
+        assert!(t.resolve_signal_value("aquacomputer:octo:temp1").is_none());
+    }
+
+    #[test]
+    fn stale_signals_are_dropped() {
+        let mut t = TelemetryState::default();
+        t.upsert("old", "", "", "", 1.0);
+        std::thread::sleep(Duration::from_millis(60));
+        t.upsert("new", "", "", "", 1.0);
+        t.drop_stale(Duration::from_millis(30));
+        assert!(!t.signals.contains_key("old"));
+        assert!(t.signals.contains_key("new"));
     }
 }

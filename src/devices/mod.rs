@@ -84,25 +84,24 @@ impl DeviceManager {
         self.log("Scanning for RGB lighting hardware...");
 
         // 1. ASRock Polychrome USB (VID 0x26CE, PID 0x01A2)
-        match asrock_polychrome::discover(api) {
-            Ok(found) => {
-                for drv in found {
-                    let desc = drv.descriptor();
-                    self.log(format!(
-                        "Found native ASRock controller: {} ({} zones, {} LEDs)",
-                        desc.name,
-                        desc.zones.len(),
-                        desc.total_leds()
-                    ));
-                    self.devices.push(ManagedDevice {
-                        driver: Box::new(drv),
-                        desc,
-                        last_sent: Vec::new(),
-                        last_error: None,
-                    });
-                }
-            }
-            Err(e) => self.log(format!("ASRock scan warning: {e}")),
+        let (found, warnings) = asrock_polychrome::discover(api);
+        for w in warnings {
+            self.log(w);
+        }
+        for drv in found {
+            let desc = drv.descriptor();
+            self.log(format!(
+                "Found native ASRock controller: {} ({} zones, {} LEDs)",
+                desc.name,
+                desc.zones.len(),
+                desc.total_leds()
+            ));
+            self.devices.push(ManagedDevice {
+                driver: Box::new(drv),
+                desc,
+                last_sent: Vec::new(),
+                last_error: None,
+            });
         }
 
         // 2. Standard USB-IF HID LampArray devices (Usage Page 0x59)

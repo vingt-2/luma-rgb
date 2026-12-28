@@ -32,6 +32,10 @@ pub fn sample_gradient(stops: &[GradientStop], value: f32) -> Rgb {
     last.color
 }
 
+/// Neutral white shown while the configured sensor has no reading, so it cannot be mistaken
+/// for a "cool" or "hot" gradient color.
+const SIGNAL_MISSING_COLOR: Rgb = Rgb::new(110, 110, 110);
+
 pub fn evaluate_signal_color(
     rule: &SignalColorRule,
     telemetry: &TelemetryState,
@@ -39,7 +43,7 @@ pub fn evaluate_signal_color(
 ) -> (Rgb, bool, Option<f32>) {
     let Some((_, val, _)) = telemetry.resolve_signal_value(&rule.signal_id) else {
         return (
-            rule.stops.first().map(|s| s.color).unwrap_or(Rgb::new(0, 140, 255)),
+            SIGNAL_MISSING_COLOR,
             false,
             None,
         );
@@ -217,7 +221,7 @@ pub fn render_zone(
                     0.0
                 };
                 let bar_pos = if effect.reverse { 1.0 - pos } else { pos };
-                if bar_pos <= frac {
+                if sig_val.is_some() && bar_pos <= frac {
                     let stop_val = min_v + bar_pos * (max_v - min_v);
                     sample_gradient(&cfg.signal_color.stops, stop_val)
                 } else {
@@ -233,7 +237,7 @@ pub fn render_zone(
         ) {
             if alert_active {
                 c = c.lerp(sig_color, 0.85);
-            } else if cfg.signal_color.overlay_blend > 0.01 {
+            } else if sig_val.is_some() && cfg.signal_color.overlay_blend > 0.01 {
                 c = c.lerp(sig_color, cfg.signal_color.overlay_blend);
             }
         }

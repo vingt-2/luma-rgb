@@ -5,7 +5,9 @@ mod devices;
 mod effects;
 mod engine;
 mod hid_db;
+mod platform;
 mod sensors;
+mod shared;
 mod solar;
 mod tray;
 mod ui;
@@ -14,6 +16,7 @@ use crate::config::AppConfig;
 use crate::devices::RgbDevice;
 use chrono::Local;
 use hidapi::HidApi;
+use std::sync::Arc;
 
 #[cfg(windows)]
 fn attach_parent_console() {
@@ -53,7 +56,10 @@ fn run_probe() {
 
     println!("\n[2] Native RGB Controllers:");
     match devices::asrock_polychrome::discover(&api) {
-        Ok(asrocks) => {
+        (asrocks, warnings) => {
+            for w in &warnings {
+                println!("  ASRock probe warning: {w}");
+            }
             if asrocks.is_empty() {
                 println!("  (none found for ASRock Polychrome USB)");
             }
@@ -68,7 +74,6 @@ fn run_probe() {
                 }
             }
         }
-        Err(e) => println!("  ASRock probe error: {e}"),
     }
 
     let lamps = devices::lamp_array::discover(&api);
@@ -148,23 +153,66 @@ fn main() -> eframe::Result<()> {
     }
 
     let start_minimized = args.iter().any(|a| a == "--minimized");
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("LumaRGB")
-        .with_inner_size([1020.0, 720.0])
-        .with_min_inner_size([840.0, 580.0]);
-    if start_minimized {
-        viewport = viewport.with_visible(false);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
+    let Some(instance) =
+        platform::InstanceGuard::acquire("Local\\LumaRGB.ShowWindow", !start_minimized)
+    else {
+        log::info!("LumaRGB is already running");
+        return Ok(());
     };
 
+    // The engine, sensors and tray live for the whole process. The window does not: closing it
+    // to the tray really ends it, because eframe never updates a hidden window on Windows.
+    let cfg = AppConfig::load();
+    let sensors = sensors::SensorHub::start();
+    let engine = engine::RgbEngine::start(cfg.clone(), Arc::clone(&sensors.state));
+    let shared = Arc::new(shared::Shared::new(cfg, engine.cmd_tx.clone()));
+    let tray = {
+        let shared = Arc::clone(&shared);
+        tray::TrayController::try_new(move |action| shared.apply_tray_action(action))
+    };
+    {
+        let shared = Arc::clone(&shared);
+        instance.listen(move || shared.request_show());
+    }
+
+    let mut result = Ok(());
+    let mut open_window = !start_minimized || tray.is_none();
+    loop {
+        if open_window {
+            shared.take_show_request();
+            result = run_window(&shared, &engine, &sensors);
+            shared.set_window(None);
+            if result.is_err() || tray.is_none() || !shared.config().minimize_to_tray {
+                break;
+            }
+        }
+        platform::pump_until(|| shared.show_requested() || shared.quit_requested());
+        if shared.quit_requested() {
+            break;
+        }
+        open_window = true;
+    }
+    result
+}
+
+fn run_window(
+    shared: &Arc<shared::Shared>,
+    engine: &engine::RgbEngine,
+    sensors: &sensors::SensorHub,
+) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("LumaRGB")
+            .with_inner_size([1020.0, 720.0])
+            .with_min_inner_size([840.0, 580.0]),
+        ..Default::default()
+    };
+    let shared = Arc::clone(shared);
+    let snapshot = Arc::clone(&engine.snapshot);
+    let telemetry = Arc::clone(&sensors.state);
     eframe::run_native(
         "LumaRGB",
         options,
-        Box::new(|cc| Ok(Box::new(ui::LumaApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::LumaApp::new(cc, shared, snapshot, telemetry)))),
     )
 }

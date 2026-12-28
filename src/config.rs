@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -329,6 +329,7 @@ pub struct LightingProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub master_brightness: f32,
     pub fps: u32,
@@ -338,6 +339,8 @@ pub struct AppConfig {
     /// Key format: "<device_id>::<zone_name>"
     pub zone_overrides: BTreeMap<String, EffectConfig>,
     pub disabled_zones: BTreeMap<String, bool>,
+    /// Zones whose red and green the user flipped, on top of what the driver detected
+    pub swapped_rg_zones: BTreeSet<String>,
     pub day_night: DayNightConfig,
     pub signal_color: SignalColorRule,
     pub signal_brightness: SignalBrightnessRule,
@@ -390,6 +393,7 @@ impl Default for AppConfig {
             global_effect: EffectConfig::default(),
             zone_overrides: BTreeMap::new(),
             disabled_zones: BTreeMap::new(),
+            swapped_rg_zones: BTreeSet::new(),
             day_night: DayNightConfig::default(),
             signal_color: SignalColorRule::default(),
             signal_brightness: SignalBrightnessRule::default(),
@@ -425,5 +429,20 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_from_older_version_keeps_settings() {
+        let mut v = serde_json::to_value(AppConfig::default()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("swapped_rg_zones");
+        obj.insert("master_brightness".to_string(), 0.5.into());
+        let cfg: AppConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(cfg.master_brightness, 0.5);
     }
 }

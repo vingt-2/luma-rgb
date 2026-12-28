@@ -3,13 +3,14 @@ use crate::config::{
     NightModeType, Rgb,
 };
 use crate::effects;
-use crate::engine::{EngineCommand, EngineSnapshot, RgbEngine};
+use crate::engine::{EngineCommand, EngineSnapshot};
 use crate::hid_db::DriverSupport;
-use crate::sensors::{SensorHub, SignalReading, TelemetryState};
+use crate::sensors::{SignalReading, TelemetryState};
+use crate::shared::Shared;
 use crate::solar::{self, CITY_PRESETS};
-use crate::tray::{TrayAction, TrayController};
 use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,91 +29,57 @@ pub struct LumaApp {
     /// Selected zone key `<device_id>::<zone_name>` or None for Global Effect
     selected_zone_key: Option<String>,
     new_profile_name: String,
-    _sensors: SensorHub,
-    telemetry_arc: std::sync::Arc<std::sync::RwLock<TelemetryState>>,
-    engine: RgbEngine,
-    tray: Option<TrayController>,
-    allow_close: bool,
+    shared: Arc<Shared>,
+    snapshot: Arc<RwLock<EngineSnapshot>>,
+    telemetry: Arc<RwLock<TelemetryState>>,
 }
 
 impl LumaApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Arc<Shared>,
+        snapshot: Arc<RwLock<EngineSnapshot>>,
+        telemetry: Arc<RwLock<TelemetryState>>,
+    ) -> Self {
         configure_style(&cc.egui_ctx);
-
-        let cfg = AppConfig::load();
-        let sensors = SensorHub::start();
-        let telemetry_arc = std::sync::Arc::clone(&sensors.state);
-        let engine = RgbEngine::start(cfg.clone(), std::sync::Arc::clone(&telemetry_arc));
-        let tray = TrayController::try_new();
+        shared.set_window(Some(cc.egui_ctx.clone()));
 
         Self {
-            cfg,
+            cfg: shared.config(),
             dirty_config: false,
             last_save: Instant::now(),
             tab: Tab::Lighting,
             selected_zone_key: None,
             new_profile_name: String::new(),
-            _sensors: sensors,
-            telemetry_arc,
-            engine,
-            tray,
-            allow_close: false,
+            shared,
+            snapshot,
+            telemetry,
         }
     }
 
     fn mark_changed(&mut self) {
         self.dirty_config = true;
-        let _ = self
-            .engine
-            .cmd_tx
-            .send(EngineCommand::UpdateConfig(self.cfg.clone()));
+        self.shared.set_config(&self.cfg);
     }
 
-    fn handle_tray_actions(&mut self, ctx: &egui::Context) {
-        let Some(ref tray) = self.tray else {
-            return;
-        };
-        for action in tray.poll_actions() {
-            match action {
-                TrayAction::ShowWindow => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::Brightness100 => {
-                    self.cfg.master_brightness = 1.0;
-                    self.mark_changed();
-                }
-                TrayAction::Brightness50 => {
-                    self.cfg.master_brightness = 0.5;
-                    self.mark_changed();
-                }
-                TrayAction::BrightnessNight => {
-                    self.cfg.master_brightness = 0.15;
-                    self.mark_changed();
-                }
-                TrayAction::BrightnessOff => {
-                    self.cfg.master_brightness = 0.0;
-                    self.mark_changed();
-                }
-                TrayAction::ModeAuto => {
-                    self.cfg.day_night.override_mode = DayNightOverride::Auto;
-                    self.mark_changed();
-                }
-                TrayAction::ModeForceDay => {
-                    self.cfg.day_night.override_mode = DayNightOverride::ForceDay;
-                    self.mark_changed();
-                }
-                TrayAction::ModeForceNight => {
-                    self.cfg.day_night.override_mode = DayNightOverride::ForceNight;
-                    self.mark_changed();
-                }
-                TrayAction::Quit => {
-                    self.cfg.save();
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
+    fn handle_tray_requests(&mut self, ctx: &egui::Context) {
+        if let Some(cfg) = self.shared.take_tray_config() {
+            self.cfg = cfg;
+        }
+        if self.shared.quit_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.shared.take_show_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+}
+
+impl Drop for LumaApp {
+    fn drop(&mut self) {
+        // The window is closing: don't lose edits still waiting for the debounced save.
+        if self.dirty_config {
+            self.cfg.save();
         }
     }
 }
@@ -164,13 +131,7 @@ fn card_frame() -> egui::Frame {
 
 impl eframe::App for LumaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window close to hide to system tray if configured
-        if ctx.input(|i| i.viewport().close_requested()) && self.cfg.minimize_to_tray && !self.allow_close && self.tray.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        self.handle_tray_actions(ctx);
+        self.handle_tray_requests(ctx);
 
         // Debounced auto-save every 1.2s when config changes
         if self.dirty_config && self.last_save.elapsed() > Duration::from_millis(1200) {
@@ -180,13 +141,12 @@ impl eframe::App for LumaApp {
         }
 
         let snap = self
-            .engine
             .snapshot
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
         let telem = self
-            .telemetry_arc
+            .telemetry
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -243,9 +203,7 @@ impl eframe::App for LumaApp {
                         // Quick Pause / Resume
                         let pause_lbl = if snap.paused { "Resume" } else { "Pause" };
                         if ui.button(pause_lbl).clicked() {
-                            let _ = self
-                                .engine
-                                .cmd_tx
+                            self.shared
                                 .send(EngineCommand::SetPaused(!snap.paused));
                         }
 
@@ -269,6 +227,12 @@ impl eframe::App for LumaApp {
                                     .small()
                                     .strong()
                                     .color(Color32::from_rgb(52, 211, 153)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Signal: unavailable")
+                                    .small()
+                                    .color(Color32::from_rgb(250, 204, 21)),
                             );
                         }
                     });
@@ -585,7 +549,7 @@ impl LumaApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Rescan").clicked() {
-                                let _ = self.engine.cmd_tx.send(EngineCommand::Rescan);
+                                self.shared.send(EngineCommand::Rescan);
                             }
                         });
                     });
@@ -672,7 +636,7 @@ impl LumaApp {
                                                         .suffix(" LEDs"),
                                                 );
                                                 if resp.changed() {
-                                                    let _ = self.engine.cmd_tx.send(
+                                                    self.shared.send(
                                                         EngineCommand::ResizeZone {
                                                             device_id: dev.id.clone(),
                                                             zone_idx: z.index,
@@ -684,6 +648,22 @@ impl LumaApp {
                                         );
                                     }
                                 });
+
+                                let mut swapped = self.cfg.swapped_rg_zones.contains(&z_key);
+                                if ui
+                                    .checkbox(&mut swapped, RichText::new("Swap red/green").small())
+                                    .on_hover_text(
+                                        "Turn on if this zone shows red where the preview shows green",
+                                    )
+                                    .changed()
+                                {
+                                    if swapped {
+                                        self.cfg.swapped_rg_zones.insert(z_key.clone());
+                                    } else {
+                                        self.cfg.swapped_rg_zones.remove(&z_key);
+                                    }
+                                    changed = true;
+                                }
 
                                 draw_led_strip(ui, z_slice);
                                 ui.add_space(4.0);
@@ -827,7 +807,7 @@ impl LumaApp {
                             .signals
                             .get(&self.cfg.signal_color.signal_id)
                             .map(|s| format!("{} — {} ({:.1} {})", s.source, s.label, s.value, s.unit))
-                            .unwrap_or_else(|| self.cfg.signal_color.signal_id.clone());
+                            .unwrap_or_else(|| format!("{} (unavailable)", self.cfg.signal_color.signal_id));
 
                         egui::ComboBox::from_id_salt("sig_color_src")
                             .selected_text(current_label)
@@ -985,7 +965,9 @@ impl LumaApp {
                             .signals
                             .get(&self.cfg.signal_brightness.signal_id)
                             .map(|s| format!("{} — {} ({:.1} {})", s.source, s.label, s.value, s.unit))
-                            .unwrap_or_else(|| self.cfg.signal_brightness.signal_id.clone());
+                            .unwrap_or_else(|| {
+                                format!("{} (unavailable)", self.cfg.signal_brightness.signal_id)
+                            });
                         egui::ComboBox::from_id_salt("sig_bright_src")
                             .selected_text(current_label)
                             .width(260.0)
@@ -1386,7 +1368,7 @@ impl LumaApp {
                 ui.label(RichText::new("Hardware Backends & Settings").strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Rescan Hardware").clicked() {
-                        let _ = self.engine.cmd_tx.send(EngineCommand::Rescan);
+                        self.shared.send(EngineCommand::Rescan);
                     }
                 });
             });
@@ -1412,10 +1394,12 @@ impl LumaApp {
                 {
                     changed = true;
                 }
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.fps, 10..=60)
-                        .text("Engine FPS"),
-                );
+                if ui
+                    .add(egui::Slider::new(&mut self.cfg.fps, 10..=60).text("Engine FPS"))
+                    .changed()
+                {
+                    changed = true;
+                }
             });
 
             ui.separator();

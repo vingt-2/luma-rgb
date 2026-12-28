@@ -1,4 +1,5 @@
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use std::sync::Arc;
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,15 +17,6 @@ pub enum TrayAction {
 
 pub struct TrayController {
     _tray: TrayIcon,
-    id_show: String,
-    id_b100: String,
-    id_b50: String,
-    id_bnight: String,
-    id_boff: String,
-    id_auto: String,
-    id_day: String,
-    id_night: String,
-    id_quit: String,
 }
 
 fn generate_rgba_icon() -> (Vec<u8>, u32, u32) {
@@ -81,30 +73,36 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
 }
 
 impl TrayController {
-    pub fn try_new() -> Option<Self> {
+    /// Builds the tray icon and calls `on_action` for every click. Must run on the main thread;
+    /// `on_action` is called from its message loop.
+    pub fn try_new(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Option<Self> {
         let menu = Menu::new();
-        let show = MenuItem::new("Show LumaRGB", true, None);
-        let b100 = MenuItem::new("Brightness: 100%", true, None);
-        let b50 = MenuItem::new("Brightness: 50%", true, None);
-        let bnight = MenuItem::new("Brightness: 15% (Dim)", true, None);
-        let boff = MenuItem::new("Lights Off (0%)", true, None);
-        let auto = MenuItem::new("Day/Night: Auto", true, None);
-        let day = MenuItem::new("Day/Night: Force Day", true, None);
-        let night = MenuItem::new("Day/Night: Force Night", true, None);
-        let quit = MenuItem::new("Quit LumaRGB", true, None);
-
-        let _ = menu.append(&show);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&b100);
-        let _ = menu.append(&b50);
-        let _ = menu.append(&bnight);
-        let _ = menu.append(&boff);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&auto);
-        let _ = menu.append(&day);
-        let _ = menu.append(&night);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&quit);
+        let mut ids: Vec<(MenuId, TrayAction)> = Vec::new();
+        let groups: [&[(&str, TrayAction)]; 4] = [
+            &[("Show LumaRGB", TrayAction::ShowWindow)],
+            &[
+                ("Brightness: 100%", TrayAction::Brightness100),
+                ("Brightness: 50%", TrayAction::Brightness50),
+                ("Brightness: 15% (Dim)", TrayAction::BrightnessNight),
+                ("Lights Off (0%)", TrayAction::BrightnessOff),
+            ],
+            &[
+                ("Day/Night: Auto", TrayAction::ModeAuto),
+                ("Day/Night: Force Day", TrayAction::ModeForceDay),
+                ("Day/Night: Force Night", TrayAction::ModeForceNight),
+            ],
+            &[("Quit LumaRGB", TrayAction::Quit)],
+        ];
+        for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                let _ = menu.append(&PredefinedMenuItem::separator());
+            }
+            for (label, action) in *group {
+                let item = MenuItem::new(label, true, None);
+                let _ = menu.append(&item);
+                ids.push((item.id().clone(), *action));
+            }
+        }
 
         let (rgba, w, h) = generate_rgba_icon();
         let icon = Icon::from_rgba(rgba, w, h).ok()?;
@@ -116,49 +114,19 @@ impl TrayController {
             .build()
             .ok()?;
 
-        Some(Self {
-            _tray: tray,
-            id_show: show.id().0.clone(),
-            id_b100: b100.id().0.clone(),
-            id_b50: b50.id().0.clone(),
-            id_bnight: bnight.id().0.clone(),
-            id_boff: boff.id().0.clone(),
-            id_auto: auto.id().0.clone(),
-            id_day: day.id().0.clone(),
-            id_night: night.id().0.clone(),
-            id_quit: quit.id().0.clone(),
-        })
-    }
-
-    pub fn poll_actions(&self) -> Vec<TrayAction> {
-        let mut actions = Vec::new();
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+        let on_action = Arc::new(on_action);
+        let on_click = Arc::clone(&on_action);
+        TrayIconEvent::set_event_handler(Some(move |ev| {
             if matches!(ev, TrayIconEvent::DoubleClick { .. }) {
-                actions.push(TrayAction::ShowWindow);
+                on_click(TrayAction::ShowWindow);
             }
-        }
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            let id = ev.id.0.as_str();
-            if id == self.id_show {
-                actions.push(TrayAction::ShowWindow);
-            } else if id == self.id_b100 {
-                actions.push(TrayAction::Brightness100);
-            } else if id == self.id_b50 {
-                actions.push(TrayAction::Brightness50);
-            } else if id == self.id_bnight {
-                actions.push(TrayAction::BrightnessNight);
-            } else if id == self.id_boff {
-                actions.push(TrayAction::BrightnessOff);
-            } else if id == self.id_auto {
-                actions.push(TrayAction::ModeAuto);
-            } else if id == self.id_day {
-                actions.push(TrayAction::ModeForceDay);
-            } else if id == self.id_night {
-                actions.push(TrayAction::ModeForceNight);
-            } else if id == self.id_quit {
-                actions.push(TrayAction::Quit);
+        }));
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            if let Some((_, action)) = ids.iter().find(|(id, _)| *id == ev.id) {
+                on_action(*action);
             }
-        }
-        actions
+        }));
+
+        Some(Self { _tray: tray })
     }
 }
