@@ -76,7 +76,10 @@ fn run_probe() {
         }
     }
 
-    let lamps = devices::lamp_array::discover(&api);
+    let (lamps, warnings) = devices::lamp_array::discover(&api);
+    for w in &warnings {
+        println!("  {w}");
+    }
     for l in lamps {
         let desc = l.descriptor();
         println!(

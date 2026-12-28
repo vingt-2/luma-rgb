@@ -124,20 +124,11 @@ pub fn daylight_at_hour(
     transition_hours: f32,
 ) -> f32 {
     let half = (transition_hours * 0.5).max(0.001);
-
-    // Handle normal day window (sunrise < sunset)
-    if sunrise_h < sunset_h {
-        let rise = smoothstep(sunrise_h - half, sunrise_h + half, h);
-        let set = 1.0 - smoothstep(sunset_h - half, sunset_h + half, h);
-        return (rise * set).clamp(0.0, 1.0);
-    }
-
-    // Wrapped window (e.g. fixed schedule where "day" wraps midnight)
-    let h_shifted = (h - sunrise_h).rem_euclid(24.0);
-    let day_len = (sunset_h - sunrise_h).rem_euclid(24.0);
-    let rise = smoothstep(-half, half, h_shifted);
-    let set = 1.0 - smoothstep(day_len - half, day_len + half, h_shifted);
-    (rise * set).clamp(0.0, 1.0)
+    let half_day = (sunset_h - sunrise_h).rem_euclid(24.0) * 0.5;
+    // Distance from the middle of the day, measured around the clock so that days and fades
+    // crossing midnight work like any other.
+    let from_midday = (h - sunrise_h - half_day + 12.0).rem_euclid(24.0) - 12.0;
+    1.0 - smoothstep(half_day - half, half_day + half, from_midday.abs())
 }
 
 pub fn evaluate(cfg: &DayNightConfig, now: DateTime<Local>) -> SolarStatus {
@@ -284,5 +275,22 @@ mod tests {
         assert!(d_midday > 0.99);
         assert!(d_midnight < 0.01);
         assert!((d_sunset - 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn schedules_never_jump() {
+        // (day starts, night starts, fade): ordinary, night from midnight, night from 01:30,
+        // and a fade that crosses midnight
+        for (rise, set, fade) in [(7.0, 22.0, 0.75), (7.0, 0.0, 1.0), (8.0, 1.5, 1.0), (7.0, 23.5, 3.0)] {
+            let at = |minute: i32| daylight_at_hour(minute as f32 / 60.0, rise, set, fade);
+            for minute in 0..1440 {
+                let step = (at((minute + 1) % 1440) - at(minute)).abs();
+                assert!(step < 0.05, "jump of {step} at minute {minute} for {rise}-{set}");
+            }
+            assert!((daylight_at_hour(rise, rise, set, fade) - 0.5).abs() < 0.01);
+            assert!((daylight_at_hour(set, rise, set, fade) - 0.5).abs() < 0.01);
+            assert!(daylight_at_hour(12.0, rise, set, fade) > 0.99);
+            assert!(daylight_at_hour(4.5, rise, set, fade) < 0.01);
+        }
     }
 }

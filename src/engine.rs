@@ -1,11 +1,10 @@
 use crate::config::{AppConfig, Rgb};
-use crate::devices::{DeviceDescriptor, DeviceManager};
+use crate::devices::{Backend, DeviceDescriptor, DeviceManager};
 use crate::effects;
-use crate::hid_db::{scan_hid_devices, ScannedHidDevice};
+use crate::hid_db::ScannedHidDevice;
 use crate::sensors::TelemetryState;
 use crate::solar::{self, SolarStatus};
 use chrono::Local;
-use hidapi::HidApi;
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -14,6 +13,8 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+
+const BRIDGE_EDIT_DELAY: Duration = Duration::from_millis(800);
 
 pub enum EngineCommand {
     UpdateConfig(AppConfig),
@@ -110,46 +111,35 @@ fn run_engine_loop(
     stop: Arc<AtomicBool>,
 ) {
     let mut manager = DeviceManager::new();
-    let mut scanned_hids: Vec<ScannedHidDevice> = Vec::new();
     let mut paused = false;
 
-    let do_rescan = |mgr: &mut DeviceManager, c: &AppConfig, hids: &mut Vec<ScannedHidDevice>| {
-        match HidApi::new() {
-            Ok(api) => {
-                *hids = scan_hid_devices(&api);
-                mgr.rescan(&api, &c.openrgb_bridge, c.enable_virtual_preview);
-            }
-            Err(e) => {
-                mgr.log(format!("HID API init error: {e}"));
-            }
-        }
-    };
+    // Set while the OpenRGB address is being edited; scanning waits until typing stops.
+    let mut bridge_rescan_at: Option<Instant> = None;
 
-    do_rescan(&mut manager, &cfg, &mut scanned_hids);
+    manager.rescan(&Backend::ALL, &cfg);
 
     let start_time = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
-        let mut need_rescan = false;
 
         // Drain pending UI/tray commands
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCommand::UpdateConfig(new_cfg) => {
-                    let bridge_changed = new_cfg.openrgb_bridge.enabled
-                        != cfg.openrgb_bridge.enabled
-                        || new_cfg.openrgb_bridge.host != cfg.openrgb_bridge.host
-                        || new_cfg.openrgb_bridge.port != cfg.openrgb_bridge.port;
-                    let virt_changed =
-                        new_cfg.enable_virtual_preview != cfg.enable_virtual_preview;
-                    cfg = new_cfg;
-                    if bridge_changed || virt_changed {
-                        need_rescan = true;
+                    let old = std::mem::replace(&mut cfg, new_cfg);
+                    let (was, now) = (&old.openrgb_bridge, &cfg.openrgb_bridge);
+                    if was.enabled != now.enabled {
+                        bridge_rescan_at = Some(Instant::now());
+                    } else if now.enabled && (was.host != now.host || was.port != now.port) {
+                        bridge_rescan_at = Some(Instant::now() + BRIDGE_EDIT_DELAY);
+                    }
+                    if old.enable_virtual_preview != cfg.enable_virtual_preview {
+                        manager.rescan(&[Backend::Virtual], &cfg);
                     }
                 }
                 EngineCommand::Rescan => {
-                    need_rescan = true;
+                    manager.rescan(&Backend::ALL, &cfg);
                 }
                 EngineCommand::ResizeZone {
                     device_id,
@@ -164,9 +154,11 @@ fn run_engine_loop(
             }
         }
 
-        if need_rescan {
-            do_rescan(&mut manager, &cfg, &mut scanned_hids);
+        if bridge_rescan_at.is_some_and(|t| Instant::now() >= t) {
+            bridge_rescan_at = None;
+            manager.rescan(&[Backend::OpenRgb], &cfg);
         }
+        manager.poll(&cfg);
 
         let time_s = start_time.elapsed().as_secs_f32();
         let solar_status = solar::evaluate(&cfg.day_night, Local::now());
@@ -215,16 +207,8 @@ fn run_engine_loop(
                 }
             }
 
-            if !paused && frame != dev.last_sent {
-                match dev.driver.apply_leds(&frame) {
-                    Ok(()) => {
-                        dev.last_sent = frame;
-                        dev.last_error = None;
-                    }
-                    Err(e) => {
-                        dev.last_error = Some(e);
-                    }
-                }
+            if !paused {
+                dev.send(frame);
             }
 
             previews.insert(dev.desc.id.clone(), preview);
@@ -235,7 +219,7 @@ fn run_engine_loop(
             snap.devices = manager.devices.iter().map(|d| d.desc.clone()).collect();
             snap.device_errors = device_errors;
             snap.previews = previews;
-            snap.scanned_hids = scanned_hids.clone();
+            snap.scanned_hids = manager.scanned_hids.clone();
             snap.openrgb_status = manager.openrgb_status.clone();
             snap.logs = manager.logs.clone();
             snap.solar = solar_status;

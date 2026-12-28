@@ -181,7 +181,7 @@ pub fn render_zone(
             EffectKind::Sparkle => {
                 let bucket = (time_s * speed * 6.0) as u32;
                 let phase = (time_s * speed * 6.0).fract();
-                let seed = bucket.wrapping_mul(374761393).wrapping_add(i as u32 * 668265263);
+                let seed = bucket.wrapping_mul(374761393).wrapping_add((i as u32).wrapping_mul(668265263));
                 let r = hash_u32(seed);
                 let spark = if r > 0.86 {
                     (phase * std::f32::consts::PI).sin()
@@ -269,5 +269,19 @@ mod tests {
         assert!((mid.r as i32 - 128).abs() <= 1);
         assert_eq!(mid.g, 0);
         assert!((mid.b as i32 - 128).abs() <= 1);
+    }
+
+    #[test]
+    fn every_effect_renders_a_long_strip() {
+        let mut cfg = AppConfig::default();
+        for kind in EffectKind::ALL {
+            cfg.global_effect.kind = *kind;
+            for t in [0.0, 1.0, 100_000.0] {
+                let telemetry = TelemetryState::default();
+                let out =
+                    render_zone(&cfg.global_effect, 300, t, &cfg, &telemetry, 1.0, 1.0, false);
+                assert_eq!(out.len(), 300);
+            }
+        }
     }
 }
