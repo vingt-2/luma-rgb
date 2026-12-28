@@ -1,9 +1,6 @@
-use crate::config::{AppConfig, Rgb};
+use crate::config::Rgb;
 use crate::devices::{DeviceDescriptor, RgbDevice, ZoneInfo};
 use hidapi::{HidApi, HidDevice};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
 pub const ASROCK_VID: u16 = 0x26CE;
 pub const ASROCK_PID: u16 = 0x01A2;
@@ -43,7 +40,6 @@ struct PolychromeZone {
     led_count: usize,
     leds_max: usize,
     addressable: bool,
-    rgswap: bool,
 }
 
 pub struct AsrockPolychromeUsb {
@@ -93,26 +89,6 @@ pub fn discover(api: &HidApi) -> (Vec<AsrockPolychromeUsb>, Vec<String>) {
     (found, warnings)
 }
 
-/// The app clears the controller's RG-swap mask while streaming, so on later scans the
-/// controller reports 0 instead of the board's real setting. Remember the last real one.
-fn remembered_rgswap(path: &Path, id: &str, reported: u8) -> u8 {
-    let mut masks: BTreeMap<String, u8> = fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    if reported == 0 {
-        return masks.get(id).copied().unwrap_or(0);
-    }
-    if masks.insert(id.to_string(), reported) != Some(reported) {
-        if let Ok(json) = serde_json::to_string_pretty(&masks) {
-            if let Err(e) = fs::write(path, json) {
-                log::warn!("Could not save ASRock RG-swap setting: {e}");
-            }
-        }
-    }
-    reported
-}
-
 /// ASRock Polychrome USB echoes the requested config table ID in `resp[3]`
 /// (for example `[00, 00, 00, 02, ...]`). Reject mismatched/interleaved replies
 /// so another process or late direct-mode packet cannot produce bogus 0-LED zones.
@@ -124,6 +100,32 @@ fn validate_header_reply(cfg: u8, resp: &[u8; 64]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Packs Direct Mode LED bytes in standard WS2812B GRB order (`[G, R, B]`).
+/// When hardware `CFG_RGSWAP` is cleared to `0x00` during Direct Mode, the MCU transmits
+/// these bytes straight out without swapping; any non-GRB strip uses the UI's per-zone toggle.
+fn pack_direct_payload(zones: &[PolychromeZone], colors: &[Rgb]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut cursor = 0usize;
+    let mut max_led_count = 0usize;
+
+    for z in zones {
+        for _ in 0..z.led_count {
+            let c = colors.get(cursor).copied().unwrap_or(Rgb::BLACK);
+            cursor += 1;
+            payload.push(c.g);
+            payload.push(c.r);
+            payload.push(c.b);
+        }
+        max_led_count += z.leds_max;
+    }
+
+    let target_len = (max_led_count + 8) * 3;
+    if payload.len() < target_len {
+        payload.resize(target_len, 0);
+    }
+    payload
 }
 
 /// LED count to store for a requested size. The controller uses 30 for "no such zone", so a
@@ -153,8 +155,6 @@ impl AsrockPolychromeUsb {
             read = ctrl.read_config_tables();
         }
         read?;
-        let state_file = AppConfig::config_path().with_file_name("asrock_rgswap.json");
-        ctrl.config_table[8] = remembered_rgswap(&state_file, &ctrl.id, ctrl.config_table[8]);
         ctrl.build_zones();
         Ok(ctrl)
     }
@@ -234,7 +234,6 @@ impl AsrockPolychromeUsb {
 
     fn build_zones(&mut self) {
         self.zones.clear();
-        let rgswap_bits = self.config_table[8];
         let avail_bits = self.config_table[9];
 
         for z in 0..8usize {
@@ -245,7 +244,6 @@ impl AsrockPolychromeUsb {
             }
             let addressable = matches!(z, 2 | 3 | 7);
             let leds_max = if addressable { 100 } else { count as usize };
-            let rgswap = ((rgswap_bits >> z) & 1) != 0;
 
             self.zones.push(PolychromeZone {
                 zone_type: z as u8,
@@ -253,7 +251,6 @@ impl AsrockPolychromeUsb {
                 led_count: count as usize,
                 leds_max,
                 addressable,
-                rgswap,
             });
         }
     }
@@ -272,13 +269,8 @@ impl AsrockPolychromeUsb {
         } else {
             MODE_STATIC
         };
-        if z.rgswap {
-            buf[0x05] = color.r;
-            buf[0x06] = color.g;
-        } else {
-            buf[0x05] = color.g;
-            buf[0x06] = color.r;
-        }
+        buf[0x05] = color.g;
+        buf[0x06] = color.r;
         buf[0x07] = color.b;
         buf[0x08] = 0xE0;
         buf[0x09] = 0xFF;
@@ -330,37 +322,13 @@ impl RgbDevice for AsrockPolychromeUsb {
 
     fn apply_leds(&mut self, colors: &[Rgb]) -> Result<(), String> {
         if !self.direct_mode_active {
-            // OpenRGB disables hardware RG swap during direct mode to prevent flashing;
-            // red and green are swapped per zone below instead.
+            // Disable hardware RG-swap during Direct Mode to prevent flashing on each frame;
+            // LEDs are always packed in native GRB order below (user overrides are applied earlier).
             self.write_header(CFG_RGSWAP, &[0x00])?;
             self.direct_mode_active = true;
         }
 
-        // Pack LEDs across all zones matching OpenRGB's WriteAllZones format
-        let mut payload = Vec::new();
-        let mut cursor = 0usize;
-        let mut max_led_count = 0usize;
-
-        for z in &self.zones {
-            for _ in 0..z.led_count {
-                let c = colors.get(cursor).copied().unwrap_or(Rgb::BLACK);
-                cursor += 1;
-                if z.rgswap {
-                    payload.push(c.r);
-                    payload.push(c.g);
-                } else {
-                    payload.push(c.g);
-                    payload.push(c.r);
-                }
-                payload.push(c.b);
-            }
-            max_led_count += z.leds_max;
-        }
-
-        let target_len = (max_led_count + 8) * 3;
-        if payload.len() < target_len {
-            payload.resize(target_len, 0);
-        }
+        let payload = pack_direct_payload(&self.zones, colors);
 
         // Send initial chunk (18 LEDs = 54 bytes starting at offset 9)
         let mut buf = [0u8; 65];
@@ -452,14 +420,16 @@ mod tests {
     }
 
     #[test]
-    fn rgswap_survives_the_app_clearing_it() {
-        let path = std::env::temp_dir().join(format!("luma-rgswap-{}.json", std::process::id()));
-        let _ = fs::remove_file(&path);
-        assert_eq!(remembered_rgswap(&path, "a", 0), 0);
-        assert_eq!(remembered_rgswap(&path, "a", 0x70), 0x70);
-        assert_eq!(remembered_rgswap(&path, "a", 0), 0x70);
-        assert_eq!(remembered_rgswap(&path, "b", 0), 0);
-        let _ = fs::remove_file(&path);
+    fn direct_payload_always_uses_grb_order() {
+        let zones = vec![PolychromeZone {
+            zone_type: 2,
+            name: "Addressable Header 1".to_string(),
+            led_count: 2,
+            leds_max: 2,
+            addressable: true,
+        }];
+        let payload = pack_direct_payload(&zones, &[Rgb::new(255, 10, 20), Rgb::new(1, 2, 3)]);
+        assert_eq!(&payload[..6], &[10, 255, 20, 2, 1, 3]);
     }
 
     #[test]
